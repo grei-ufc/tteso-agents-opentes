@@ -14,28 +14,30 @@ BACKENDS
            sorteia a perda, e o atraso e propagacao + transmissao (tamanho da
            mensagem sobre a banda) + jitter exponencial. Permite rodar o
            experimento de perda sem depender do OMNeT++.
-`omnet`    cliente ZMQ do servidor de rotas 6TiSCH do conteiner `comm`
-           (`comm-opentes/Tisch.cc`). E a rede LPWA de Melo (2022,
-           secao 6.1.5): PER por distancia pelo modelo de Pister-Hack, matriz de
-           adjacencia com limiar de PER 0,5, roteamento multi-salto e atraso
-           vindo do slotframe do TSCH. Cada envio vira uma consulta com origem,
-           destino e tamanho, e a resposta traz atraso e descarte daquele par.
+`omnet`    a rede de comunicacao do OMNeT++, pelo Mosaik. As mensagens NAO saem
+           daqui: vao para uma fila de saida que o simulador Mosaik dos agentes
+           (`market_agents.MarketMosaikSim`) publica a cada passo para o
+           simulador de comunicacao do TSCC (`omnet_consulta.py`), o unico que
+           conversa com o OMNeT++, por ZeroMQ. O relatorio de cada mensagem
+           volta pelo Mosaik no mesmo instante (laco `weak` do cenario), e so
+           entao a mensagem entregue segue para o agente de destino.
 
 TEMPO
 -----
-O atraso e aplicado no relogio do reactor do Twisted, porque a negociacao inteira
-acontece DENTRO de um passo do Mosaik, com o relogio da co-simulacao parado.
-`time_scale` comprime esse atraso: a rede LPWA entrega em dezenas de segundos
-por mensagem, o que faria cada rodada levar minutos de relogio real. Com
-`time_scale = 0.02` o padrao temporal e preservado e o experimento fica viavel.
-O valor NAO simulado (o atraso nominal) e o que vai para a telemetria.
+A negociacao inteira acontece DENTRO de um passo do Mosaik, com o relogio da
+co-simulacao parado. No `omnet`, o laco entre agentes e rede gira no mesmo
+instante, e o atraso de cada mensagem e o tempo simulado pelo OMNeT++: vai para
+a contabilidade dos ciclos e para o traco, sem espera em relogio real.
+No `lossy`, o atraso e aplicado no relogio do reactor do Twisted, comprimido por
+`time_scale`.
 
 IDENTIDADE DOS AGENTES
 ----------------------
-O canal `lossy` so precisa do tamanho da mensagem. O 6TiSCH precisa saber QUEM
-fala com QUEM, porque o PER depende da distancia entre os dois radios. O `route`
-passa origem e destino em todos os backends, e o `node_map` traduz o nome local
-do agente para o nome da posicao dele no `nodes_xy.csv` do caso.
+O canal `lossy` so precisa do tamanho da mensagem. A rede do OMNeT++ precisa
+saber QUEM fala com QUEM, porque o PER depende da distancia entre os dois
+radios: cada agente e uma entidade do Mosaik ligada ao no dele na topologia, e
+`node_map_from_case` traduz o nome do agente para o nome da posicao dele no
+`nodes_xy.csv` do caso.
 """
 
 import csv
@@ -115,85 +117,19 @@ class LossyBackend:
         return self.propagation + transmission + jitter, False
 
 
-class OmnetBackend:
-    """Cliente do servidor de rotas 6TiSCH do conteiner `comm`.
+class OmnetMosaikBackend:
+    """Rede do OMNeT++ alcancada pelo Mosaik.
 
-    Uma consulta por envio, sincrona. O custo e de dezenas de microssegundos por
-    mensagem em ZMQ local, desprezivel perto do que a propria rede simulada
-    cobra, e mantem a ordem dos eventos: quem pergunta primeiro e atendido
-    primeiro, que e o que o servidor OMNeT++ supoe.
-
-    O acesso e serializado por trava. Um socket REQ tem maquina de estados
-    propria, alterna send e recv e NAO e seguro para uso concorrente; o
-    `SolverProtocol` responde de dentro de um `defer_to_thread`, entao ha mais de
-    uma thread enviando. Sem a trava o socket para com "Operation cannot be
-    accomplished in current state" no meio da negociacao.
+    Nao calcula nada: marca que as mensagens vao para a fila de saida do
+    `NetworkLink`, que o simulador Mosaik dos agentes publica para o simulador de
+    comunicacao. Atraso, perda e saltos chegam depois, nos relatorios.
     """
 
     name = "omnet"
-
-    def __init__(self, host=None, port=None, node_map=None, timeout_ms=120000):
-        import zmq
-
-        self.host = host or os.environ.get("OMNET_HOST", "comm")
-        self.port = int(port or os.environ.get("OMNET_NET_PORT", "5556"))
-        self.node_map = node_map or {}
-        self.unmapped = set()
-        self.timeout_ms = timeout_ms
-        self._zmq = zmq
-        self._lock = threading.Lock()
-        self._ctx = zmq.Context.instance()
-        self._sock = None
-        self._open()
-        self.hops = []
-
-    def _open(self):
-        self._sock = self._ctx.socket(self._zmq.REQ)
-        self._sock.setsockopt(self._zmq.RCVTIMEO, self.timeout_ms)
-        self._sock.setsockopt(self._zmq.LINGER, 0)
-        self._sock.connect(f"tcp://{self.host}:{self.port}")
-
-    def _ask(self, payload):
-        with self._lock:
-            try:
-                self._sock.send_json(payload)
-                return self._sock.recv_json()
-            except self._zmq.ZMQError:
-                # Um REQ que perdeu o sincronismo nao volta sozinho: so refazendo
-                # o socket. Melhor cair aqui, com a causa a vista, do que seguir
-                # com uma rede que nao responde.
-                self._sock.close()
-                self._open()
-                raise
-
-    def _name(self, aid_name):
-        if aid_name in self.node_map:
-            return self.node_map[aid_name]
-        # Sem posicao no `nodes_xy.csv` o no nao existe no modelo de radio. O
-        # servidor entrega sem atraso e o registro fica aqui, para nao passar
-        # despercebido.
-        self.unmapped.add(aid_name)
-        return aid_name
-
-    def info(self):
-        return self._ask({"action": "info"})
-
-    def transmit(self, size_bytes, sender=None, receiver=None):
-        reply = self._ask({"action": "route",
-                           "src": self._name(sender),
-                           "dst": self._name(receiver),
-                           "bytes": int(size_bytes)})
-        self.hops.append(int(reply.get("hops", 0)))
-        return float(reply.get("delay", 0.0)), bool(reply.get("dropped", False))
-
-    def close(self):
-        # Fecha so o socket. O `stop` encerraria a simulacao OMNeT++ do outro
-        # lado, e o servidor e compartilhado: quem controla o ciclo de vida dele
-        # e o compose, nao o cliente.
-        self._sock.close()
+    via_mosaik = True
 
 
-BACKENDS = {"ideal": IdealBackend, "lossy": LossyBackend, "omnet": OmnetBackend}
+BACKENDS = {"ideal": IdealBackend, "lossy": LossyBackend, "omnet": OmnetMosaikBackend}
 
 
 class NetworkLink:
@@ -220,6 +156,15 @@ class NetworkLink:
         self.delays = []
         self._trace = None
         self._writer = None
+        # Pelo Mosaik: mensagens aguardando relatorio (id -> registro) e fila de
+        # saida da leva corrente. A trava protege as duas, porque o PADE pode
+        # enviar de fora da thread do reactor (o `defer_to_thread` do solver).
+        self.via_mosaik = getattr(backend, "via_mosaik", False)
+        self._trava = threading.Lock()
+        self._proximo_id = 0
+        self.pendentes = {}
+        self.saida = []
+        self.saltos = []
         if trace_path:
             self._trace = open(trace_path, "w", newline="")
             self._writer = csv.writer(self._trace)
@@ -302,6 +247,9 @@ class NetworkLink:
             size = self._size(message)
             src = getattr(message.sender, "localname", None)
             dst = getattr(receiver, "localname", None)
+            if self.via_mosaik:
+                self._enfileirar(original_send, message, receiver, size, src, dst)
+                continue
             delay, dropped = self.backend.transmit(size, src, dst)
             self.sent += 1
             if self.cycle is not None:
@@ -330,6 +278,64 @@ class NetworkLink:
                 reactor.callLater(delay * self.time_scale, original_send,
                                   message, [receiver])
 
+    # ---- pelo Mosaik -------------------------------------------------------
+    def _enfileirar(self, original_send, message, receiver, size, src, dst):
+        """Guarda a mensagem para o proximo passo do Mosaik."""
+        with self._trava:
+            self._proximo_id += 1
+            mid = self._proximo_id
+            self.pendentes[mid] = {
+                "send": original_send, "message": message, "receiver": receiver,
+                "bytes": size, "de": src, "para": dst, "ciclo": self.cycle,
+                "t": self.ctx_t, "performative": message.performative,
+            }
+            self.saida.append({"id": mid, "de": src, "para": dst, "bytes": size,
+                               "tipo": message.performative})
+            self.sent += 1
+            if self.cycle is not None:
+                self.cycle["messages"] += 1
+                self.cycle["bytes"] += size
+
+    def tem_saida(self):
+        with self._trava:
+            return bool(self.saida)
+
+    def drenar(self):
+        """Mensagens da leva corrente, por agente de origem; esvazia a fila."""
+        with self._trava:
+            leva, self.saida = self.saida, []
+        por_agente = {}
+        for m in leva:
+            por_agente.setdefault(m["de"], []).append(m)
+        return por_agente
+
+    def aplicar_relatorios(self, relatorios):
+        """Relatorios do simulador de comunicacao: contabiliza e entrega."""
+        for r in sorted(relatorios, key=lambda x: x["id"]):
+            with self._trava:
+                reg = self.pendentes.pop(r["id"], None)
+            if reg is None:
+                continue
+            delay, dropped = float(r.get("atraso", 0.0)), not r.get("entregue", True)
+            self.saltos.append(int(r.get("saltos", 0)))
+            ciclo = reg["ciclo"]
+            if ciclo is not None:
+                if dropped:
+                    ciclo["dropped"] += 1
+                else:
+                    ciclo["max_delay"] = max(ciclo["max_delay"], delay)
+            if self._writer:
+                self._writer.writerow([
+                    f"{time.time():.6f}", "" if reg["t"] is None else reg["t"],
+                    ciclo["name"] if ciclo else "", reg["de"] or "?", reg["para"] or "?",
+                    reg["performative"], reg["bytes"], f"{delay:.6f}", int(dropped)])
+                self._trace.flush()
+            if dropped:
+                self.dropped += 1
+                continue
+            self.delays.append(delay)
+            reg["send"](reg["message"], [reg["receiver"]])
+
     def summary(self):
         delivered = self.sent - self.dropped
         out = {
@@ -348,7 +354,7 @@ class NetworkLink:
                 d["n"] += 1
                 d["delay"] += c["max_delay"]
             out["cycle_mean_s"] = {k: v["delay"] / v["n"] for k, v in por_nome.items()}
-        hops = getattr(self.backend, "hops", None)
+        hops = self.saltos or getattr(self.backend, "hops", None)
         if hops:
             out["hops_mean"] = sum(hops) / len(hops)
             out["hops_max"] = max(hops)
@@ -386,8 +392,7 @@ def install(agents, backend_name=None, trace_path=None, time_scale=TIME_SCALE,
     backend_name = backend_name or os.environ.get("NET_BACKEND", "ideal")
     if backend_name not in BACKENDS:
         raise ValueError(f"backend de rede desconhecido: {backend_name}")
-    kwargs = {"node_map": node_map} if backend_name == "omnet" else {}
-    link = NetworkLink(BACKENDS[backend_name](**kwargs), trace_path, time_scale)
+    link = NetworkLink(BACKENDS[backend_name](), trace_path, time_scale)
 
     for agent in agents:
         original = agent._send

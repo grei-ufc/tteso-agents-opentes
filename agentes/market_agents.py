@@ -15,7 +15,11 @@ ESCOLHAS DE IMPLEMENTACAO
 -------------------------
 1. UM simulador Mosaik para todos os agentes: um unico `MosaikCon` vive no
    agente de mercado, e os demais agentes sao alcancados pelo registro
-   `AGENTS`. E o padrao do exemplo `pade/tests/mosaik_example`.
+   `AGENTS`. E o padrao do exemplo `pade/tests/mosaik_example`. Com a rede do
+   OMNeT++ (`NET_BACKEND=omnet`), cada agente da rede e tambem uma entidade
+   `AgenteRede` do Mosaik, ligada ao simulador de comunicacao do TSCC: as
+   mensagens saem em `msg_out` e os relatorios de entrega voltam em `msg_in`,
+   num laco no mesmo instante do Mosaik (ver `MarketMosaikSim.step`).
 
 2. Mosaik API 3.0: `step(time, inputs, max_advance)`, `init` com
    `time_resolution`.
@@ -96,17 +100,17 @@ def _round_timeout():
     backend = os.environ.get("NET_BACKEND", "ideal")
     if backend == "ideal":
         return 120.0
+    if backend == "omnet":
+        # Pela rede do OMNeT++ no Mosaik, a mensagem chega na leva seguinte do
+        # laco, sem espera em relogio real: o timeout so precisa cobrir o tempo
+        # de calculo de quem responde. Uma mensagem perdida espera isto antes da
+        # retransmissao.
+        return 15.0
     if backend == "lossy":
         # O canal com perda entrega em segundos (34 kB a 50 kbps sao 5,4 s): 60 s
         # nominais ja sao mais de dez vezes a maior entrega. Tres janelas, como na
         # 6TiSCH, fariam cada mensagem perdida esperar 45 min de relogio a escala 1.
         return max(3.0, 60.0 * escala)
-    # Uma rodada e um CFP descendo e uma proposta subindo. Com a analise por
-    # fase, cada um leva de 300 a 540 s nominais na rede 6TiSCH, e a ida e volta
-    # chega a cerca de 1000 s: um limite pensado para 200 s por mensagem
-    # disparava retransmissoes sem perda nenhuma. A referencia passa a ser a
-    # janela de 15 min: so se retransmite o que nao chegou em tres janelas de
-    # tempo de rede.
     janela = float(os.environ.get("MARKET_WINDOW_S", "900"))
     return max(20.0, 3.0 * janela * escala)
 
@@ -216,7 +220,10 @@ AGENTS = {}          # localname -> instancia, para o simulador Mosaik alcancar
 
 MOSAIK_MODELS = {
     "api_version": "3.0",
-    "type": "time-based",
+    # Hibrido: passo proprio a cada 15 min e, no mesmo instante, um passo a mais
+    # a cada leva de relatorios da rede (laco `weak` com o simulador de
+    # comunicacao).
+    "type": "hybrid",
     "models": {
         "MarketMAS": {
             "public": True,
@@ -230,6 +237,22 @@ MOSAIK_MODELS = {
             "public": True,
             "params": ["nome"],
             "attrs": ["tap"],
+        },
+        # A rede de agentes: uma entidade `Rede` cujos filhos sao os agentes que
+        # usam o meio de comunicacao, cada um com o no dele na topologia
+        # (`extra_info`), para o cenario ligar cada filho ao no correspondente
+        # do simulador de comunicacao.
+        "Rede": {
+            "public": True,
+            "params": [],
+            "attrs": [],
+        },
+        "AgenteRede": {
+            "public": False,
+            "params": [],
+            "attrs": ["msg_out", "msg_in"],
+            "trigger": ["msg_in"],
+            "non-persistent": ["msg_out"],
         },
     },
 }
@@ -1722,22 +1745,48 @@ class MarketAgent(_AgenteMercado):
 # ---------------------------------------------------------------------------
 
 class MarketMosaikSim(MosaikCon):
-    """Um unico simulador Mosaik para todo o sistema multi-agentes."""
+    """Um unico simulador Mosaik para todo o sistema multi-agentes.
+
+    Cada instante do Mosaik abre uma fase: a negociacao do dia seguinte em t = 0
+    e a operacao a cada 15 min. O passo responde ao Mosaik de dois jeitos:
+
+      - com `None`, quando ha uma leva de mensagens na fila de saida da rede: o
+        Mosaik as entrega ao simulador de comunicacao e volta a este simulador,
+        no mesmo instante, com os relatorios (laco `weak` do cenario);
+      - com o proximo instante, quando a fase fechou e nao ha mais o que enviar.
+
+    Sem a rede do OMNeT++ no Mosaik (`ideal` ou `lossy`), nao ha laco: o passo
+    responde com o proximo instante quando a fase fecha, como antes.
+    """
 
     def __init__(self, agent):
         super().__init__(MOSAIK_MODELS, agent)
         self.step_size = STEP_SIZE
-        self.entities = {}       # eid -> no, porta ou ("regulador", indice)
+        self.entities = {}       # eid -> no, porta, ("regulador", indice) ou ("rede", agente)
         self.reguladores, self.taps = load_taps() if REGULADOR == "previsao" else ([], None)
         if REGULADOR == "previsao" and not self.reguladores:
             raise SystemExit("MARKET_REGULADOR=previsao, mas a matriz de sensibilidade nao "
                              "tem as derivacoes da previsao: regere com sensitivity.py day")
+        self._instante = None    # instante do Mosaik em curso
+        self._fase_aberta = False
+        self._esperando = False
+        self._leva = {}          # agente -> mensagens publicadas no passo corrente
 
     def init(self, sid, time_resolution=1.0, step_size=STEP_SIZE, **kwargs):
         self.step_size = int(step_size)
         return MOSAIK_MODELS
 
     def create(self, num, model, node=None, porta=None, nome=None, **params):
+        if model == "Rede":
+            import network_link
+            nos = network_link.node_map_from_case(self.agent.case)
+            filhos = []
+            for agente in sorted(a for a in AGENTS if a in nos and a != "solver"):
+                eid = f"rede_{agente}"
+                self.entities[eid] = ("rede", agente)
+                filhos.append({"eid": eid, "type": "AgenteRede",
+                               "extra_info": {"agente": agente, "no": nos[agente]}})
+            return [{"eid": "rede", "type": model, "children": filhos}]
         if model == "Regulador":
             eid = f"reg_{nome}"
             # Em `neutro` nao ha derivacoes da previsao: o indice fica vazio e o
@@ -1758,22 +1807,70 @@ class MarketMosaikSim(MosaikCon):
         return [{"eid": eid, "type": model}]
 
     def step(self, time, inputs, max_advance=0):
-        self.time = time
+        self._leva = {}
+        # Relatorios da rede (laco no mesmo instante): contabiliza e entrega.
+        relatorios = [r for attrs in inputs.values()
+                      for lista in attrs.get("msg_in", {}).values() for r in (lista or [])]
+        if relatorios and LINK is not None:
+            LINK.aplicar_relatorios(relatorios)
+        if time != self._instante:
+            # Primeiro passo deste instante: abre a fase.
+            self._instante = time
+            self.time = time
+            self._fase_aberta = self._abrir_fase(time)
+        self._aguardar()
+        return None
+
+    def _abrir_fase(self, time):
         if time == 0:
-            # A negociacao acontece antes do dia comecar. O passo fica ABERTO
-            # ate a rodada fechar; quem o libera e o `release_step`.
+            # A negociacao acontece antes do dia comecar. A fase fica ABERTA ate
+            # a rodada fechar; quem a fecha e o `release_step`.
             self.agent.call_later(0.1, self.agent.start_negotiation)
-            return None
+            return True
         if OPERATION:
             # Fase de operacao: a cada 15 min o DSO confere o desvio realizado.
-            # O passo fica aberto do mesmo jeito.
             t = min(int(time // self.step_size), PERIODS - 1)
             self.agent.call_later(0.05, self.agent.start_operation, t)
-            return None
-        return time + self.step_size
+            return True
+        return False
+
+    def _aguardar(self):
+        """Responde ao Mosaik quando houver leva para a rede ou a fase fechar."""
+        if self._esperando:
+            return
+        self._esperando = True
+        pela_rede = LINK is not None and LINK.via_mosaik
+
+        def verificar(vista=False):
+            if pela_rede and LINK.tem_saida():
+                # Mensagens de um mesmo callback ja chegam juntas; a espera curta
+                # junta tambem as de agentes que respondem quase ao mesmo tempo.
+                if not vista:
+                    reactor.callLater(0.02, verificar, True)
+                    return
+                self._leva = LINK.drenar()
+                self._responder(None)
+            elif not self._fase_aberta:
+                self._responder(self._instante + self.step_size)
+            else:
+                reactor.callLater(0.01, verificar)
+
+        # Nunca de dentro do proprio `step`: o driver do PADE ainda esta tratando
+        # a mensagem do Mosaik, e a resposta tem de sair depois.
+        reactor.callLater(0, verificar)
+
+    def _responder(self, proximo):
+        """Resposta ao `step` em curso, com o proximo passo proprio (ou `None`)."""
+        self._esperando = False
+        conexao = self.agent.mosaik_connection
+        conexao.transport.write(self._create_message(1, self.msg_id_step, proximo))
+        conexao.message = None
+        conexao.mosaik_msg_id = None
+        conexao.await_gen = None
 
     def release_step(self):
-        self.step_done()
+        """A fase do instante corrente fechou (negociacao ou operacao)."""
+        self._fase_aberta = False
 
     def get_data(self, outputs):
         t = min(int(self.time // self.step_size), PERIODS - 1)
@@ -1782,6 +1879,10 @@ class MarketMosaikSim(MosaikCon):
         for eid, attrs in outputs.items():
             node = self.entities[eid]
             data[eid] = {}
+            if isinstance(node, tuple) and node[0] == "rede":
+                if "msg_out" in attrs and self._leva.get(node[1]):
+                    data[eid]["msg_out"] = self._leva[node[1]]
+                continue
             if isinstance(node, tuple):                  # regulador
                 # `neutro` envia a derivacao 0 de forma explicita: o adaptador do
                 # OpenDSS deixa o regulador onde o circuito o resolveu ao
@@ -1909,11 +2010,8 @@ def _install_network(agents, case=None):
                                 float(os.environ.get("NET_TIME_SCALE", "1.0")),
                                 node_map=node_map)
     if backend == "omnet":
-        info = link.backend.info()
-        print(f"[rede] 6TiSCH: {info['nodes']} nos, {info['links']} enlaces, "
-              f"PER medio {info['mean_link_per']:.4f}, "
-              f"{info['mean_hops']:.2f} saltos em media, "
-              f"{info['unreachable_pairs']} pares sem rota", flush=True)
+        print("[rede] mensagens pelo simulador de comunicacao do Mosaik "
+              "(entidades AgenteRede, laco no mesmo instante)", flush=True)
     return link
 
 
